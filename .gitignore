@@ -1,0 +1,3 @@
+# Antigravity Deck hooks
+.agents/hooks.json
+.agents/scripts/deck-hook.mjs
