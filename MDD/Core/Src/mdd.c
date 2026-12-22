@@ -51,6 +51,7 @@ extern TIM_HandleTypeDef htim14;
  * bit 15..8 : メッセージ種別 (MSG_TYPE)
  * bit 7..0  : サブID / チャンネル (SUB_ID)
  */
+/* MDD1〜MDD4 など台数を増やすときは mdd.h の MDD_NODE_ID を変更する (このファイルは編集不要) */
 #define MDD_CAN_PREFIX 0x1EU
 #define MDD_NODE_ID_BROADCAST 0xFFU
 
