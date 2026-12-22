@@ -39,11 +39,10 @@ ROS2 PC から USB-to-CAN アダプタを介し、**モータ（MDD）・サー�
     - [2. 統合 GUI (Altair Unified GUI — Python)](#2-統合-gui-altair-unified-gui--python)
       - [特徴](#特徴)
       - [使い方](#使い方-1)
-    - [3. Altair Web Controller (ブラウザ)](#3-altair-web-controller-ブラウザ)
-      - [アクセス URL](#アクセス-url)
+    - [3. Altair_module_system_control (Windows アプリ)](#3-altair_module_system_control-windows-アプリ)
+      - [ダウンロードと導入](#ダウンロードと導入)
       - [対応環境](#対応環境)
       - [主な機能](#主な機能)
-      - [UI の特徴](#ui-の特徴)
       - [使い方](#使い方-2)
   - [ライセンス](#ライセンス)
 
@@ -308,7 +307,7 @@ Altair Module System では、用途に応じて **3 種類** の制御ツール
 |---|---|---|---|
 | モジュール個別 GUI | Python (Ubuntu/Windows) | 各 1 種類 | シンプル。単一モジュールのテストに最適 |
 | 統合 GUI (Unified/Advanced) | Python (Ubuntu/Windows) | MDD + Servo + Solenoid | タブ切替で全モジュール一括操作 |
-| **Altair Web Controller** | **ブラウザ (Chrome/Edge)** | **MDD + Servo + Solenoid** | **インストール不要。動的モジュール追加、Blockly 自動化、ゲームコントローラー対応** |
+| Altair_module_system_control | Windows 11 ネイティブアプリ (Rust + Tauri v2) | MDD v2 / Servo / Solenoid / RoboMaster / RobStride | Ethernet-CAN / USB-to-CAN 両対応、Blockly 自動化、ゲームコントローラー、自動アップデート対応 |
 
 ### 1. モジュール個別 GUI (Python)
 
@@ -390,52 +389,42 @@ python Altair_module_system_win.py
 
 ---
 
-### 3. Altair Web Controller (ブラウザ)
+### 3. Altair_module_system_control (Windows アプリ)
 
-> **別リポジトリ**: [Altair_module_system_control](https://github.com/Altairu/Altair_module_system_control)
+> 別リポジトリ: [Altair_module_system_control](https://github.com/Altairu/Altair_module_system_control)
 
-MDD・Servo・Solenoid Valve を **ブラウザからインストール不要で直接制御** できるウェブアプリケーションです。  
-Python やドライバのインストールが不要で、URL を開くだけで動作します。
+Rust と Tauri v2 で作成された Windows 11 向けの軽量ネイティブ統合制御アプリです。Windows 標準の WebView2 上で動作する単一の実行ファイル `altair_module_system_control.exe` として提供され、Node.js や npm、ROS 2 環境は不要です。
 
-#### アクセス URL
+#### ダウンロードと導入
 
-🌐 **https://altairu.github.io/Altair_module_system_control/**
+[GitHub Releases](https://github.com/Altairu/Altair_module_system_control/releases) の最新リリースから `altair_module_system_control_setup.exe` をダウンロードして実行します。管理者権限は不要です。アプリ起動時に新バージョンを自動確認し、画面左下のボタンからワンクリックで自己更新できます。
 
 #### 対応環境
 
 | 項目 | 要件 |
 |---|---|
-| ブラウザ | パソコン版 **Google Chrome** または **Microsoft Edge** |
-| CAN インターフェース | slcan プロトコル（USB を COM ポートとして認識するもの） |
-| 通信方式 | Web Serial API（ブラウザ標準機能） |
-
-> **注意**: Firefox / Safari / スマートフォンブラウザでは Web Serial API が利用できないため動作しません。  
-> PCAN や SocketCAN 等の専用ドライバが必要なデバイスには対応していません。
+| OS | Windows 11 (WebView2 標準搭載) |
+| CAN インターフェース | Ethernet-CAN 変換基板 (TCP 192.168.2.123:5000 / 推奨) または USB-to-CAN (slcan) |
+| モバイル版 | Android 8.0 以上向けのネイティブアプリ (Beta) を同リポジトリに収録 |
 
 #### 主な機能
 
 | 機能 | 説明 |
 |---|---|
-| **ダッシュボード** | MDD・Servo・Solenoid のモジュールカードを動的に追加し、スライダーやチェックボックスでリアルタイム制御 |
-| **動的モジュール構成** | モジュールを無制限に追加可能。Base CAN ID を自由に設定でき、同種モジュール複数台もサポート |
-| **Automation (Blockly)** | Google Blockly を用いた Scratch ライクなマクロ・トリガー作成機能。MDD のリミットスイッチ等を条件に、他のモジュールを自動制御 |
-| **Game Controller** | USB / Bluetooth 接続のゲームコントローラー入力をマッピングし、ボタンやスティックでモジュールを操作 |
-| **システムログ** | 送受信ログをリアルタイムで表示・確認 |
-| **設定の保存** | ブラウザの LocalStorage に設定を自動保存。次回アクセス時に復元 |
-
-#### UI の特徴
-
-- **Glassmorphism + ダークテーマ** を採用したモダンなデザイン
-- **サイドバーナビゲーション**: Dashboard / Automation / Controller / Logs をワンクリックで切り替え
-- **レスポンシブレイアウト**: モジュールカードが画面サイズに応じてグリッド配置
+| ダッシュボード | MDD v2 / Servo / Solenoid / RoboMaster / RobStride のモジュールカードを動的に追加しリアルタイム制御 |
+| MDD v2 クイック操作 | Node ID 指定、PWM / 速度 / 角度 モード切替、最大 PWM 設定、運転中の PID / モード即時反映、チャンネル別および全軸のエンコーダ / PID リセット、待機停止 (E-Stop) |
+| Automation (Blockly) | Google Blockly によるビジュアルプログラミングから Python コードを生成して実行 (MDD リセット / モード変更 / PID 変更ブロック対応) |
+| Game Controller | PS3 / PS5 コントローラーを含むゲームパッド入力で各モジュールを操作 |
+| プロファイル管理 | モジュール構成を JSON プロファイルとして保存・切替・インポート・エクスポート |
+| システムログ | 送受信 CAN フレームや動作ログをリアルタイム表示 |
 
 #### 使い方
 
-1. 上記の URL に Chrome または Edge でアクセス
-2. サイドバーの **Connection** セクションで Bitrate を選択し、「**Connect USB**」ボタンをクリック
-3. OS のダイアログで slcan デバイス（COM ポート）を選択して接続
-4. サイドバーの **Modules** セクションで「**Add Module**」をクリックし、モジュールタイプ・名前・Base CAN ID を指定して追加
-5. **Dashboard** 上に表示されるモジュールカードで制御操作を行う
+1. インストールした `Altair_module_system_control` を起動する
+2. 画面左上の `CAN Connection` で `Ethernet` (推奨) または `USB (slcan)` を選択して接続する
+3. `Manage Modules` の `Add Module` からモジュールを追加する (MDD の初期値は Node ID `1`)
+4. `Send Params` で各 MDD へパラメータと制御モードを送信して制御を開始する
+5. 各モジュールカード上部の `UI操作送信` トグルを ON にしてスライダーやリセットボタンで操作する
 
 ---
 
