@@ -67,18 +67,23 @@ ROS2 PC から USB-to-CAN アダプタを介し、**モータ（MDD）・サー�
 
 ## CAN ID マップ
 
-| CAN ID | 方向 | モジュール | 内容 |
-|---|---|---|---|
-| `0x100` | PC → MCU | Servo | 6ch 角度指令 (6B) |
-| `0x200`–`0x203` | PC → MCU | MDD | Motor1-4 パラメータ設定 (各 8B) |
-| `0x210` | PC → MCU | MDD | 4ch モード設定 (4B) |
-| `0x220` | PC → MCU | MDD | 4ch 目標値指令 (8B) |
-| `0x230` | MCU → PC | MDD | ステータス返信 (8B) |
-| `0x240` | MCU → PC | MDD | 4ch エンコーダ角度 (8B) |
-| `0x250` | MCU → PC | MDD | 4ch エンコーダ回転速度 (8B) |
-| `0x300` | PC → MCU | Solenoid Valve | 12ch 電磁弁 ON/OFF (2B) |
+MDD は **プロトコル v2 (29bit 拡張 ID / IEEE 754 float / DLC=8 固定)** を採用しています。
+Servo と Solenoid Valve は従来の 11bit 標準 ID です。
 
-> **Note**: 各 CAN ID はモジュール側のファームウェアにハードコードされていますが、GUIツール（統合GUI・Web Controller）では Base CAN ID を変更可能です。複数の同種モジュールを使用する場合は、ファームウェア側の CAN ID も合わせて変更してください。
+| CAN ID | 種別 | 方向 | モジュール | 内容 |
+|---|---|---|---|---|
+| `0x100` | 標準 11bit | PC → MCU | Servo | 6ch 角度指令 (6B) |
+| `0x1E<NN>0100`–`0103` | 拡張 29bit | PC → MCU | MDD | Motor1-4 PID ゲイン P/I (`float` × 2, 8B) |
+| `0x1E<NN>0200`–`0203` | 拡張 29bit | PC → MCU | MDD | Motor1-4 PID ゲイン D (`float`) / 方向 (`int8`) / 最大 PWM (`uint8`) (8B) |
+| `0x1E<NN>0300` | 拡張 29bit | PC → MCU | MDD | 4ch 制御モード (`0`=PWM, `1`=速度, `2`=角度) + enable (8B) |
+| `0x1E<NN>0400` | 拡張 29bit | PC → MCU | MDD | 制御コマンド (エンコーダリセット / PIDリセット / 同時リセット / 緊急停止, 8B) |
+| `0x1E<NN>1000`–`1001` | 拡張 29bit | PC → MCU | MDD | 目標値指令 M1/M2, M3/M4 (`float` × 2, 各 8B) |
+| `0x1E<NN>2000` | 拡張 29bit | MCU → PC | MDD | ステータス返信 (Limit SW1-4, エラー, 状態, 現在モードパック, 8B) |
+| `0x1E<NN>2100`–`2101` | 拡張 29bit | MCU → PC | MDD | エンコーダ角度 M1/M2, M3/M4 (`float [deg]` × 2, 各 8B) |
+| `0x1E<NN>2200`–`2201` | 拡張 29bit | MCU → PC | MDD | エンコーダ回転速度 M1/M2, M3/M4 (`float [rps]` × 2, 各 8B) |
+| `0x300` | 標準 11bit | PC → MCU | Solenoid Valve | 12ch 電磁弁 ON/OFF (2B) |
+
+> `<NN>` は MDD の Node ID (`0x01`–`0xFE` / `0xFF` はブロードキャスト予約)。MDD1 は `0x01` (`0x1E01xxxx`)、MDD2 は `0x02` (`0x1E02xxxx`) です。
 
 ---
 
@@ -120,63 +125,40 @@ CAN1 で ROS2 からパラメータ/目標値を受信し、STM32F446 でエン�
 
 ### メインループ処理フロー
 
-1. **初期化** — HAL/CubeMX 初期化後、Altair_library_for_CubeIDE を用いて MotorDriver/Encoder/CAN1 を初期化し、パラメータ設定モードで起動。
-2. **パラメータ設定モード** — CAN ID `0x200`–`0x203` の各パラメータと CAN ID `0x210` のモード設定を受信。4モータ分のパラメータ設定が完了するまで、制御用目標値は受信しません。
-3. **制御実行モードへの遷移** — 4モータ分パラメータ設定完了で `APP_MODE_CONTROL` へ移行。移行後はパラメータ設定を受信しません。変更する場合はマイコンの再起動が必要です。
-4. **制御実行モード** — 1ms 周期でエンコーダ差分から速度/角度/位置を更新し、モード（速度/角度/位置）に応じて PID 演算して PWM へ反映。目標値は CAN ID `0x220` (8B) で受信。
-5. **ステータス返信** — 10ms 周期で CAN ID `0x230` を常時送信（パラメータ設定/制御実行の状態に関わらず）。
-6. **LED 制御** — パラメータ設定完了後（制御実行モード）に ON。
+1. **初期化** — HAL/CubeMX 初期化後、Altair_library_for_CubeIDE を用いて MotorDriver/Encoder/CAN1 を初期化し、32bit マスクフィルタで自局 (`0x1E<NN>0000`) とブロードキャスト (`0x1EFF0000`) のみを受信するよう設定して待機モード (`MDD_MODE_PARAM_SET`) で起動。
+2. **待機モード** — CAN 拡張 ID `MSG=0x01` (P/I) / `MSG=0x02` (D/方向/最大PWM) の計 8 フレーム (4 モータ分) をすべて受信したうえで、`MSG=0x03` で `enable=1` を受信すると `MDD_MODE_CONTROL` へ移行。
+3. **制御実行モード** — 10ms 周期で制御モード (`0`=PWM, `1`=速度[rps], `2`=角度[deg]) に応じて出力を更新し、最大 PWM 制限でクランプしてモータへ反映。運転中も `MSG=0x01`〜`0x04` を常時受け付け、PID ゲイン・方向・最大 PWM・制御モードの動的変更およびエンコーダ/PID リセットに対応。
+4. **フェイルセーフ** — `ERR_CAN_RX_TIMEOUT` (1000ms 無受信) が発生した場合、エラーフラグを立てると同時に全軸の出力を PWM 0・目標値 0・PID リセットへ落とす。
+5. **フィードバック返信** — 2ms 間隔のラウンドロビンで、エンコーダ角度 2 フレーム (`MSG=0x21`)、回転速度 2 フレーム (`MSG=0x22`)、ステータス 1 フレーム (`MSG=0x20`) を常時送信 (約 10〜15ms 周期)。
+6. **LED 制御** — 制御実行モード時に ON、待機モード時に OFF。
 
-### CAN 通信仕様 (すべて CAN1, 1 Mbps)
+### CAN 通信仕様 (MDD v2: 29bit 拡張 ID, 1 Mbps, DLC=8 固定, リトルエンディアン)
 
-#### A. パラメータ設定 (PC → MDD)
+ID 算出式: `(0x1E << 24) | (node_id << 16) | (msg_type << 8) | sub_id`
 
-**CAN ID**: Motor1=`0x200`, Motor2=`0x201`, Motor3=`0x202`, Motor4=`0x203`
+#### A. PID パラメータおよび出力設定 (PC → MDD)
 
-Payload: 8B (little-endian int16)
+* `MSG = 0x01`, `SUB = 0..3` (M1〜M4 P/I): `Byte0-3` = `kp (float)`, `Byte4-7` = `ki (float)`
+* `MSG = 0x02`, `SUB = 0..3` (M1〜M4 D/出力設定): `Byte0-3` = `kd (float)`, `Byte4` = `dir (int8: +1 / -1)`, `Byte5` = `max_pwm (uint8: 0..99)`, `Byte6-7` = 予約 (`0`)
 
-| バイト | 内容 |
-|---|---|
-| Byte0-1 | P ゲイン ×1000 |
-| Byte2-3 | I ゲイン ×1000 |
-| Byte4-5 | D ゲイン ×1000 |
-| Byte6-7 | 車輪径/出力方向 |
+#### B. 制御モード設定 / 運転状態 (PC → MDD)
 
-Byte6-7 の解釈:
-- 絶対値 = 車輪径 [mm]
-- 符号: 正=通常方向, 負=反転方向
-- 例: `0x0064` (100) → 車輪径 100mm, 通常方向 / `0xFF9C` (-100) → 車輪径 100mm, 反転方向
+* `MSG = 0x03`, `SUB = 0x00`: `Byte0-3` = M1〜M4 モード (`0`=PWM, `1`=速度[rps], `2`=角度[deg]), `Byte4` = `enable` (`1`=制御開始・維持, `0`=待機停止), `Byte5-7` = 予約 (`0`)
 
-**CAN ID `0x210`** (モード設定): Payload 4B — Byte0–3 が M1–M4 のモード値 (0=速度, 1=角度, 2=位置)
+#### C. 制御コマンド (PC → MDD)
 
-#### B. 目標値指令 (PC → MDD)
+* `MSG = 0x04`, `SUB = 0x00`: `Byte0` = コマンド種別 (`0x01`=エンコーダリセット, `0x02`=PIDリセット, `0x03`=同時リセット, `0x04`=緊急停止・待機復帰), `Byte1` = チャンネルマスク (`bit0..3`), `Byte2-5` = プリセット角度 [deg] (`float`), `Byte6-7` = 予約 (`0`)
 
-制御実行モードでのみ有効。
+#### D. 目標値指令 (PC → MDD)
 
-**CAN ID `0x220`**: Payload 8B (little-endian int16)
+* `MSG = 0x10`, `SUB = 0x00`: `Byte0-3` = M1 目標 (`float`), `Byte4-7` = M2 目標 (`float`)
+* `MSG = 0x10`, `SUB = 0x01`: `Byte0-3` = M3 目標 (`float`), `Byte4-7` = M4 目標 (`float`)
 
-| バイト | 内容 |
-|---|---|
-| Byte0-1 | M1 目標 ×10 |
-| Byte2-3 | M2 目標 ×10 |
-| Byte4-5 | M3 目標 ×10 |
-| Byte6-7 | M4 目標 ×10 |
+#### E. ステータスおよびエンコーダデータ返信 (MDD → PC)
 
-スケール: 速度モード=rps×10, 角度モード=deg×10, 位置モード=mm×10
-
-#### C. ステータス返信 (MDD → PC)
-
-**CAN ID `0x230`**: Payload 8B（常時送信、10ms 周期）
-
-| バイト | 内容 |
-|---|---|
-| Byte0 | Limit SW1 |
-| Byte1 | Limit SW2 |
-| Byte2 | Limit SW3 |
-| Byte3 | Limit SW4 |
-| Byte4 | エラーコード |
-| Byte5 | システム状態 (0=パラメータ設定, 1=制御実行) |
-| Byte6–7 | 未使用 (0固定) |
+* `MSG = 0x20`, `SUB = 0x00`: `Byte0-3` = Limit SW1〜SW4, `Byte4` = エラーコード, `Byte5` = システム状態 (`0`=待機, `1`=制御実行), `Byte6` = 現在制御モードパック (`M1<<0 | M2<<2 | M3<<4 | M4<<6`), `Byte7` = 予約 (`0`)
+* `MSG = 0x21`, `SUB = 0x00 / 0x01`: エンコーダ角度 M1/M2, M3/M4 (`float [deg]` × 2)
+* `MSG = 0x22`, `SUB = 0x00 / 0x01`: エンコーダ速度 M1/M2, M3/M4 (`float [rps]` × 2)
 
 ### エラーコード
 
@@ -184,36 +166,10 @@ Byte6-7 の解釈:
 |---|---|---|
 | `0x00` | NORMAL | 正常 |
 | `0x01` | INIT_TIMEOUT | 初期化タイムアウト |
-| `0x02` | CAN_RX_TIMEOUT | 一定時間 CAN 受信なし |
+| `0x02` | CAN_RX_TIMEOUT | 1000ms 以上 CAN 受信なし (全軸 PWM 0 フェイルセーフ発動) |
 | `0x04` | CAN_TX_FAIL | フィードバック送信失敗 |
 
 > エラーコードはビットフラグで、同時に複数立つ場合があります。
-
-#### D. エンコーダデータ送信 (MDD → PC)
-
-モード（パラメータ設定/制御実行）に関わらず常時送信されます（10ms 周期）。
-
-**CAN ID `0x240`** (角度): Payload 8B
-
-| バイト | 内容 |
-|---|---|
-| Byte0–1 | M1 角度 (int16_t, little-endian, 単位: 0.1 deg) |
-| Byte2–3 | M2 角度 |
-| Byte4–5 | M3 角度 |
-| Byte6–7 | M4 角度 |
-
-例: `0x04D2` (1234) → 123.4 deg
-
-**CAN ID `0x250`** (回転速度): Payload 8B
-
-| バイト | 内容 |
-|---|---|
-| Byte0–1 | M1 回転速度 (int16_t, little-endian, 単位: 0.01 rps) |
-| Byte2–3 | M2 回転速度 |
-| Byte4–5 | M3 回転速度 |
-| Byte6–7 | M4 回転速度 |
-
-例: `0x007B` (123) → 1.23 rps
 
 ---
 

@@ -8,7 +8,9 @@
 
 // 受信データを管理する構造体
 typedef struct {
-    uint32_t std_id;         // スタンダードID
+    uint32_t std_id;         // スタンダードID (11bit)
+    uint32_t ext_id;         // エクステンデッドID (29bit)
+    uint8_t  is_extended;    // 0: 標準ID, 1: 拡張ID
     uint8_t  data[8];        // データ本体
     uint8_t  dlc;            // データ長
 } CanRxData;
@@ -39,7 +41,9 @@ uint8_t Can_Receive(CanRxQueue *queue, CanRxData *out);
 
 // 関数プロトタイプ
 HAL_StatusTypeDef Can_Init(CAN_HandleTypeDef *hcan, const CanInitConfig *config);
+HAL_StatusTypeDef Can_ConfigExtFilter(CAN_HandleTypeDef *hcan, uint32_t filter_bank, uint32_t ext_id, uint32_t ext_mask, uint32_t fifo);
 HAL_StatusTypeDef Can_Transmit(CAN_HandleTypeDef *hcan, uint32_t std_id, uint8_t *pData, uint8_t size);
+HAL_StatusTypeDef Can_TransmitExt(CAN_HandleTypeDef *hcan, uint32_t ext_id, uint8_t *pData, uint8_t size);
 
 // デフォルト設定ヘルパ
 CanInitConfig Can_DefaultInitConfig(CAN_HandleTypeDef *hcan);

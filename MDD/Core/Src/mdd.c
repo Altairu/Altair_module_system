@@ -1,19 +1,25 @@
 #include "mdd.h"
 #include "Altair_library_for_CubeIDE/altair.h"
+#include <math.h>
 #include <stdint.h>
+#include <string.h>
 
 typedef enum { MDD_MODE_PARAM_SET = 0, MDD_MODE_CONTROL = 1 } MDD_Mode_t;
 
+/* 制御モード定義 (v2: 0=PWM, 1=速度, 2=角度) */
 typedef enum {
-  MDD_CTRL_SPEED = 0,
-  MDD_CTRL_ANGLE = 1,
-  MDD_CTRL_POSITION = 2
+  MDD_CTRL_PWM = 0,
+  MDD_CTRL_SPEED = 1,
+  MDD_CTRL_ANGLE = 2
 } MDD_CtrlMode_t;
 
+/* 定期送信ステップ (5フレームをラウンドロビン送信) */
 typedef enum {
-  MDD_TX_STEP_DEG = 0,
-  MDD_TX_STEP_RPS = 1,
-  MDD_TX_STEP_STATUS = 2
+  MDD_TX_STEP_DEG_01 = 0,
+  MDD_TX_STEP_DEG_23 = 1,
+  MDD_TX_STEP_RPS_01 = 2,
+  MDD_TX_STEP_RPS_23 = 3,
+  MDD_TX_STEP_STATUS = 4
 } MDD_TxStep_t;
 
 extern CAN_HandleTypeDef hcan1;
@@ -34,53 +40,34 @@ extern TIM_HandleTypeDef htim14;
 #define ENCODER_PERIOD_MS 1
 #define CONTROL_PERIOD_MS 10
 
-#define STATUS_PERIOD_MS 5
-#define ENCODER_TX_PERIOD_MS 5 /* エンコーダー送信周期 (モード問わず常時) */
+/* 定期送信の1フレーム間隔 [ms] (5フレームで10ms〜15ms周期) */
+#define TX_STEP_PERIOD_MS 2
 #define INIT_WAIT_TIMEOUT_MS 2000
 #define CAN_RX_TIMEOUT_MS 1000
 
-#define CAN_ID_PARAM_BASE 0x200U
-#define CAN_ID_MODE 0x210U
-#define CAN_ID_TARGET 0x220U
-#define CAN_ID_STATUS 0x230U
-#define CAN_ID_DEG 0x240U /* エンコーダ角度送信 (baseId + 0x40) */
-#define CAN_ID_RPS 0x250U /* エンコーダ回転速度送信 (baseId + 0x50) */
+/* 29bit 拡張ID 構造:
+ * bit 28..24: プロトコル識別子 (0x1E = Altair MDD 固定)
+ * bit 23..16: Node ID (0x01..0xFE, 0xFF=ブロードキャスト)
+ * bit 15..8 : メッセージ種別 (MSG_TYPE)
+ * bit 7..0  : サブID / チャンネル (SUB_ID)
+ */
+#define MDD_CAN_PREFIX 0x1EU
+#define MDD_NODE_ID_BROADCAST 0xFFU
 
-/*　CANのID規則
-MDD1
-#define CAN_ID_PARAM_BASE      0x200U
-#define CAN_ID_MODE            0x210U
-#define CAN_ID_TARGET          0x220U
-#define CAN_ID_STATUS          0x230U
-#define CAN_ID_DEG             0x240U
-#define CAN_ID_RPS             0x250U
+#define MDD_MSG_PARAM_PI 0x01U  /* PC -> MCU: Kp/Ki (float x 2), SUB=0..3 */
+#define MDD_MSG_PARAM_D 0x02U   /* PC -> MCU: Kd (float), dir (i8), max_pwm (u8), SUB=0..3 */
+#define MDD_MSG_MODE 0x03U      /* PC -> MCU: 4ch 制御モード + enable, SUB=0 */
+#define MDD_MSG_COMMAND 0x04U   /* PC -> MCU: リセット/緊急停止コマンド, SUB=0 */
+#define MDD_MSG_TARGET 0x10U    /* PC -> MCU: 目標値 (float x 2), SUB=0(M1/M2), 1(M3/M4) */
+#define MDD_MSG_STATUS 0x20U    /* MCU -> PC: ステータス + 現在モードパック, SUB=0 */
+#define MDD_MSG_DEG 0x21U       /* MCU -> PC: エンコーダ角度 [deg] (float x 2), SUB=0, 1 */
+#define MDD_MSG_RPS 0x22U       /* MCU -> PC: エンコーダ速度 [rps] (float x 2), SUB=0, 1 */
 
-MDD2
-#define CAN_ID_PARAM_BASE      0x204U
-#define CAN_ID_MODE            0x214U
-#define CAN_ID_TARGET          0x224U
-#define CAN_ID_STATUS          0x234U
-#define CAN_ID_DEG             0x244U
-#define CAN_ID_RPS             0x254U
-
-MDD3
-#define CAN_ID_PARAM_BASE      0x208U
-#define CAN_ID_MODE            0x218U
-#define CAN_ID_TARGET          0x228U
-#define CAN_ID_STATUS          0x238U
-#define CAN_ID_DEG             0x248U
-#define CAN_ID_RPS             0x258U
-
-MDD4
-#define CAN_ID_PARAM_BASE      0x20CU
-#define CAN_ID_MODE            0x21CU
-#define CAN_ID_TARGET          0x22CU
-#define CAN_ID_STATUS          0x23CU
-#define CAN_ID_DEG             0x24CU
-#define CAN_ID_RPS             0x25CU
-
-(オフセット規則: DEG = baseId + 0x40, RPS = baseId + 0x50)
-*/
+/* 制御コマンド種別 (MSG=0x04 Byte0) */
+#define MDD_CMD_ENC_RESET 0x01U
+#define MDD_CMD_PID_RESET 0x02U
+#define MDD_CMD_ALL_RESET 0x03U
+#define MDD_CMD_ESTOP 0x04U
 
 #define ERR_NORMAL 0x00U
 #define ERR_INIT_TIMEOUT 0x01U
@@ -92,7 +79,7 @@ MDD4
 
 static MDD_Mode_t g_mode = MDD_MODE_PARAM_SET;
 static MDD_CtrlMode_t g_ctrl_mode[MOTOR_COUNT] = {
-    MDD_CTRL_SPEED, MDD_CTRL_SPEED, MDD_CTRL_SPEED, MDD_CTRL_SPEED};
+    MDD_CTRL_PWM, MDD_CTRL_PWM, MDD_CTRL_PWM, MDD_CTRL_PWM};
 
 static MotorDriver g_motor[MOTOR_COUNT];
 static Encoder g_encoder[MOTOR_COUNT];
@@ -101,7 +88,9 @@ static Pid g_pid[MOTOR_COUNT];
 
 static double g_target_val[MOTOR_COUNT] = {0.0, 0.0, 0.0, 0.0};
 static int g_output_dir[MOTOR_COUNT] = {1, 1, 1, 1};
-static uint8_t g_param_received[MOTOR_COUNT] = {0U, 0U, 0U, 0U};
+static uint8_t g_max_pwm[MOTOR_COUNT] = {99U, 99U, 99U, 99U};
+static uint8_t g_param_pi_received[MOTOR_COUNT] = {0U, 0U, 0U, 0U};
+static uint8_t g_param_d_received[MOTOR_COUNT] = {0U, 0U, 0U, 0U};
 
 static uint8_t g_error_code = ERR_NORMAL;
 
@@ -109,25 +98,48 @@ static uint32_t boot_tick = 0U;
 static uint32_t last_can_rx_tick = 0U;
 static uint32_t last_control_tick = 0U;
 static uint32_t last_tx_tick = 0U;
-static MDD_TxStep_t g_tx_step = MDD_TX_STEP_DEG;
+static MDD_TxStep_t g_tx_step = MDD_TX_STEP_DEG_01;
 
 static uint8_t g_limit_sw_state[LIMIT_SW_COUNT] = {0U, 0U, 0U, 0U};
 static uint8_t g_limit_sw_diff_count[LIMIT_SW_COUNT] = {0U, 0U, 0U, 0U};
 
-static int MDD_ClampPwm(double in) {
-  int v = (int)in;
-  if (v > 99) {
-    v = 99;
+static uint32_t MDD_MakeCanId(uint8_t node_id, uint8_t msg_type, uint8_t sub_id) {
+  return ((uint32_t)MDD_CAN_PREFIX << 24) | ((uint32_t)node_id << 16) |
+         ((uint32_t)msg_type << 8) | (uint32_t)sub_id;
+}
+
+/* アライメント例外回避のため memcpy で float を読み書きする */
+static float MDD_ReadF32Le(const uint8_t *data) {
+  float v = 0.0f;
+  memcpy(&v, data, sizeof(float));
+  return v;
+}
+
+static void MDD_WriteF32Le(uint8_t *data, float val) {
+  memcpy(data, &val, sizeof(float));
+}
+
+static int MDD_ClampPwm(double in, uint8_t max_pwm) {
+  int limit = (int)max_pwm;
+  if (limit > 99) {
+    limit = 99;
   }
-  if (v < -99) {
-    v = -99;
+  if (limit < 0) {
+    limit = 0;
+  }
+  int v = (int)in;
+  if (v > limit) {
+    v = limit;
+  }
+  if (v < -limit) {
+    v = -limit;
   }
   return v;
 }
 
 static uint8_t MDD_AllParamsReceived(void) {
   for (int i = 0; i < MOTOR_COUNT; i++) {
-    if (g_param_received[i] == 0U) {
+    if ((g_param_pi_received[i] == 0U) || (g_param_d_received[i] == 0U)) {
       return 0U;
     }
   }
@@ -154,10 +166,6 @@ static uint8_t MDD_ReadLimitSw(uint8_t index) {
   return (HAL_GPIO_ReadPin(GPIOC, pin) == GPIO_PIN_SET) ? 1U : 0U;
 }
 
-static int16_t MDD_ReadI16Le(const uint8_t *data) {
-  return (int16_t)((uint16_t)data[0] | ((uint16_t)data[1] << 8));
-}
-
 static void MDD_UpdateLimitSwDebounce(void) {
   for (uint8_t i = 0U; i < LIMIT_SW_COUNT; i++) {
     uint8_t raw = MDD_ReadLimitSw(i);
@@ -176,83 +184,109 @@ static void MDD_UpdateLimitSwDebounce(void) {
   }
 }
 
-static void MDD_ProcessParamFrame(uint32_t id, const uint8_t *data,
-                                  uint8_t dlc) {
-  if ((id < CAN_ID_PARAM_BASE) || (id > (CAN_ID_PARAM_BASE + 3U)) ||
-      (dlc != 8U)) {
+static void MDD_EnterStandby(void) {
+  g_mode = MDD_MODE_PARAM_SET;
+  for (int i = 0; i < MOTOR_COUNT; i++) {
+    g_target_val[i] = 0.0;
+    Pid_reset(&g_pid[i]);
+    MotorDriver_setSpeed(&g_motor[i], 0);
+  }
+#ifdef LED_Pin
+  HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);
+#endif
+}
+
+static void MDD_ProcessParamPiFrame(uint8_t sub_id, const uint8_t *data,
+                                    uint8_t dlc) {
+  if ((sub_id >= MOTOR_COUNT) || (dlc != 8U)) {
     return;
   }
 
-  int idx = (int)(id - CAN_ID_PARAM_BASE);
-  int16_t p_raw = MDD_ReadI16Le(&data[0]);
-  int16_t i_raw = MDD_ReadI16Le(&data[2]);
-  int16_t d_raw = MDD_ReadI16Le(&data[4]);
-  int16_t dia_dir_raw = MDD_ReadI16Le(&data[6]);
-
-  double kp = (double)p_raw / 1000.0;
-  double ki = (double)i_raw / 1000.0;
-  double kd = (double)d_raw / 1000.0;
-
-  Pid_Init(&g_pid[idx]);
-  Pid_setGainWithLimit(&g_pid[idx], kp, ki, kd, 0.01, 100.0);
-
-  if (dia_dir_raw >= 0) {
-    g_output_dir[idx] = 1;
-    g_encoder[idx].diameter = (double)dia_dir_raw;
-  } else {
-    g_output_dir[idx] = -1;
-    g_encoder[idx].diameter = (double)(-dia_dir_raw);
+  float kp = MDD_ReadF32Le(&data[0]);
+  float ki = MDD_ReadF32Le(&data[4]);
+  if (!isfinite(kp) || !isfinite(ki)) {
+    return;
   }
 
-  g_param_received[idx] = 1U;
+  /* 運転中の動的ゲイン変更では積分項を維持したまま kp / ki だけ差し替える */
+  g_pid[sub_id].kp = (double)kp;
+  g_pid[sub_id].ki = (double)ki;
+  g_pid[sub_id].time_constant = 0.01;
+  g_pid[sub_id].integral_limit = 100.0;
+  g_param_pi_received[sub_id] = 1U;
+}
+
+static void MDD_ProcessParamDFrame(uint8_t sub_id, const uint8_t *data,
+                                   uint8_t dlc) {
+  if ((sub_id >= MOTOR_COUNT) || (dlc != 8U)) {
+    return;
+  }
+
+  float kd = MDD_ReadF32Le(&data[0]);
+  if (!isfinite(kd)) {
+    return;
+  }
+
+  int8_t dir = (int8_t)data[4];
+  uint8_t max_pwm = data[5];
+  if (max_pwm > 99U) {
+    max_pwm = 99U;
+  }
+
+  g_pid[sub_id].kd = (double)kd;
+  g_pid[sub_id].time_constant = 0.01;
+  g_pid[sub_id].integral_limit = 100.0;
+  g_output_dir[sub_id] = (dir < 0) ? -1 : 1;
+  g_max_pwm[sub_id] = max_pwm;
+  g_param_d_received[sub_id] = 1U;
 }
 
 static void MDD_ProcessModeFrame(const uint8_t *data, uint8_t dlc) {
-  /* USB-CAN(DLC=4)とEthernet-CAN(固定DLC=8)の双方を受け付ける */
-  if (dlc < 4U) {
+  if (dlc < 5U) {
     return;
   }
 
+  uint8_t enable = data[4];
+  if (enable == 0U) {
+    for (int i = 0; i < MOTOR_COUNT; i++) {
+      if (data[i] == (uint8_t)MDD_CTRL_PWM) {
+        g_ctrl_mode[i] = MDD_CTRL_PWM;
+      } else if (data[i] == (uint8_t)MDD_CTRL_SPEED) {
+        g_ctrl_mode[i] = MDD_CTRL_SPEED;
+      } else if (data[i] == (uint8_t)MDD_CTRL_ANGLE) {
+        g_ctrl_mode[i] = MDD_CTRL_ANGLE;
+      }
+    }
+    MDD_EnterStandby();
+    return;
+  }
+
+  /* 制御開始には4軸分の P/I および D/出力設定の計8フレーム受信が必須 */
   if (MDD_AllParamsReceived() == 0U) {
     return;
   }
 
-  uint8_t mode_changed = (g_mode == MDD_MODE_PARAM_SET);
+  uint8_t was_standby = (g_mode == MDD_MODE_PARAM_SET);
 
   for (int i = 0; i < MOTOR_COUNT; i++) {
-    if (data[i] == 0U) {
-      g_ctrl_mode[i] = MDD_CTRL_SPEED;
-    } else if (data[i] == 1U) {
-      g_ctrl_mode[i] = MDD_CTRL_ANGLE;
-    } else if (data[i] == 2U) {
-      g_ctrl_mode[i] = MDD_CTRL_POSITION;
-    } else {
-      g_ctrl_mode[i] = MDD_CTRL_SPEED;
+    MDD_CtrlMode_t new_mode = g_ctrl_mode[i];
+    if (data[i] == (uint8_t)MDD_CTRL_PWM) {
+      new_mode = MDD_CTRL_PWM;
+    } else if (data[i] == (uint8_t)MDD_CTRL_SPEED) {
+      new_mode = MDD_CTRL_SPEED;
+    } else if (data[i] == (uint8_t)MDD_CTRL_ANGLE) {
+      new_mode = MDD_CTRL_ANGLE;
     }
-  }
 
-  if (mode_changed) {
-    for (int i = 0; i < MOTOR_COUNT; i++) {
-      /* エンコーダのハードウェアタイマー値をリセット */
-      Encoder_Reset(&g_encoder[i]);
-
-      /* エンコーダの蓄積データと計算用変数をリセット */
-      g_encoder[i].limit = 0;
-      g_encoder[i].before_rot = 0.0;
-      g_encoder[i].before_deg = 0.0;
-
-      g_encoder_data[i].count = 0;
-      g_encoder_data[i].rot = 0.0;
-      g_encoder_data[i].deg = 0.0;
-      g_encoder_data[i].distance = 0.0;
-      g_encoder_data[i].velocity = 0.0;
-      g_encoder_data[i].rps = 0.0;
-
-      /* PIDの内部状態(積分項や過去の偏差)をリセット */
+    if (was_standby || (new_mode != g_ctrl_mode[i])) {
+      g_ctrl_mode[i] = new_mode;
       Pid_reset(&g_pid[i]);
-
-      /* 安全のため目標値も0にリセットし、切り替え直後の急発進を防ぐ */
-      g_target_val[i] = 0.0;
+      if (new_mode == MDD_CTRL_ANGLE) {
+        /* 角度モード切替時は現在角度を初期目標にして急発進を防ぐ */
+        g_target_val[i] = g_encoder_data[i].deg;
+      } else {
+        g_target_val[i] = 0.0;
+      }
     }
   }
 
@@ -262,14 +296,60 @@ static void MDD_ProcessModeFrame(const uint8_t *data, uint8_t dlc) {
 #endif
 }
 
-static void MDD_ProcessTargetFrame(const uint8_t *data, uint8_t dlc) {
-  if (dlc != 8U) {
+static void MDD_ProcessCommandFrame(const uint8_t *data, uint8_t dlc) {
+  if (dlc < 6U) {
     return;
   }
 
+  uint8_t cmd_type = data[0];
+  uint8_t ch_mask = data[1];
+  float preset_val = MDD_ReadF32Le(&data[2]);
+
+  if (cmd_type == MDD_CMD_ESTOP) {
+    MDD_EnterStandby();
+    return;
+  }
+
+  if ((cmd_type == MDD_CMD_ENC_RESET) || (cmd_type == MDD_CMD_ALL_RESET)) {
+    if (!isfinite(preset_val)) {
+      return;
+    }
+  }
+
   for (int i = 0; i < MOTOR_COUNT; i++) {
-    int16_t raw = MDD_ReadI16Le(&data[i * 2]);
-    g_target_val[i] = (double)raw / 10.0;
+    if ((ch_mask & (uint8_t)(1U << i)) == 0U) {
+      continue;
+    }
+
+    if ((cmd_type == MDD_CMD_ENC_RESET) || (cmd_type == MDD_CMD_ALL_RESET)) {
+      Encoder_SetAngleDeg(&g_encoder[i], &g_encoder_data[i], (double)preset_val);
+      if (g_ctrl_mode[i] == MDD_CTRL_ANGLE) {
+        /* 角度制御中のエンコーダリセット時は目標値も同期させて急変を防ぐ */
+        g_target_val[i] = (double)preset_val;
+      }
+    }
+
+    if ((cmd_type == MDD_CMD_PID_RESET) || (cmd_type == MDD_CMD_ALL_RESET)) {
+      Pid_reset(&g_pid[i]);
+    }
+  }
+}
+
+static void MDD_ProcessTargetFrame(uint8_t sub_id, const uint8_t *data,
+                                   uint8_t dlc) {
+  if ((dlc != 8U) || (sub_id > 1U)) {
+    return;
+  }
+
+  float t0 = MDD_ReadF32Le(&data[0]);
+  float t1 = MDD_ReadF32Le(&data[4]);
+  int base_ch = (int)sub_id * 2;
+
+  if (isfinite(t0)) {
+    g_target_val[base_ch] = (double)t0;
+  }
+  if (isfinite(t1)) {
+    g_target_val[base_ch + 1] = (double)t1;
   }
 }
 
@@ -278,22 +358,45 @@ static void MDD_ProcessCan(void) {
 
   /* 受信キューに溜まった全フレームを順番に処理する */
   while (Can_Receive(&g_can1_rx_queue, &rx) != 0U) {
+    if (rx.is_extended == 0U) {
+      continue;
+    }
+
+    uint32_t ext_id = rx.ext_id;
+    uint8_t prefix = (uint8_t)((ext_id >> 24) & 0x1FU);
+    uint8_t node_id = (uint8_t)((ext_id >> 16) & 0xFFU);
+    uint8_t msg_type = (uint8_t)((ext_id >> 8) & 0xFFU);
+    uint8_t sub_id = (uint8_t)(ext_id & 0xFFU);
+
+    if (prefix != MDD_CAN_PREFIX) {
+      continue;
+    }
+    if ((node_id != MDD_NODE_ID) && (node_id != MDD_NODE_ID_BROADCAST)) {
+      continue;
+    }
+
     last_can_rx_tick = HAL_GetTick();
 
-    uint32_t id = rx.std_id;
-    uint8_t dlc = rx.dlc;
-    uint8_t *data = rx.data;
-
-    if (g_mode == MDD_MODE_PARAM_SET) {
-      if ((id >= CAN_ID_PARAM_BASE) && (id <= (CAN_ID_PARAM_BASE + 3U))) {
-        MDD_ProcessParamFrame(id, data, dlc);
-      } else if (id == CAN_ID_MODE) {
-        MDD_ProcessModeFrame(data, dlc);
+    switch (msg_type) {
+    case MDD_MSG_PARAM_PI:
+      MDD_ProcessParamPiFrame(sub_id, rx.data, rx.dlc);
+      break;
+    case MDD_MSG_PARAM_D:
+      MDD_ProcessParamDFrame(sub_id, rx.data, rx.dlc);
+      break;
+    case MDD_MSG_MODE:
+      MDD_ProcessModeFrame(rx.data, rx.dlc);
+      break;
+    case MDD_MSG_COMMAND:
+      MDD_ProcessCommandFrame(rx.data, rx.dlc);
+      break;
+    case MDD_MSG_TARGET:
+      if ((g_mode == MDD_MODE_CONTROL) && (node_id == MDD_NODE_ID)) {
+        MDD_ProcessTargetFrame(sub_id, rx.data, rx.dlc);
       }
-    } else {
-      if ((id == CAN_ID_TARGET) && (dlc == 8U)) {
-        MDD_ProcessTargetFrame(data, dlc);
-      }
+      break;
+    default:
+      break;
     }
   }
 }
@@ -316,27 +419,36 @@ static void MDD_RunControlStep(void) {
   if (g_mode != MDD_MODE_CONTROL) {
     for (int i = 0; i < MOTOR_COUNT; i++) {
       MotorDriver_setSpeed(&g_motor[i], 0);
-      /* PARAM MODE中はPIDの内部状態(I項など)をリセットして、不要な出力を防ぐ */
       Pid_reset(&g_pid[i]);
     }
     return;
   }
 
-  for (int i = 0; i < MOTOR_COUNT; i++) {
-    double feedback = 0.0;
+  /* 通信途絶タイムアウト時はフェイルセーフとして全軸PWM 0・目標値0・PIDリセット */
+  if ((g_error_code & ERR_CAN_RX_TIMEOUT) != 0U) {
+    for (int i = 0; i < MOTOR_COUNT; i++) {
+      g_target_val[i] = 0.0;
+      Pid_reset(&g_pid[i]);
+      MotorDriver_setSpeed(&g_motor[i], 0);
+    }
+    return;
+  }
 
-    if (g_ctrl_mode[i] == MDD_CTRL_SPEED) {
-      feedback = g_encoder_data[i].rps;
+  for (int i = 0; i < MOTOR_COUNT; i++) {
+    double out = 0.0;
+
+    if (g_ctrl_mode[i] == MDD_CTRL_PWM) {
+      out = g_target_val[i];
+    } else if (g_ctrl_mode[i] == MDD_CTRL_SPEED) {
+      out = Pid_control(&g_pid[i], g_target_val[i], g_encoder_data[i].rps,
+                        CONTROL_PERIOD_MS);
     } else if (g_ctrl_mode[i] == MDD_CTRL_ANGLE) {
-      feedback = g_encoder_data[i].deg;
-    } else if (g_ctrl_mode[i] == MDD_CTRL_POSITION) {
-      feedback = g_encoder_data[i].distance;
+      out = Pid_control(&g_pid[i], g_target_val[i], g_encoder_data[i].deg,
+                        CONTROL_PERIOD_MS);
     }
 
-    double out =
-        Pid_control(&g_pid[i], g_target_val[i], feedback, CONTROL_PERIOD_MS);
     out *= (double)g_output_dir[i];
-    MotorDriver_setSpeed(&g_motor[i], MDD_ClampPwm(out));
+    MotorDriver_setSpeed(&g_motor[i], MDD_ClampPwm(out, g_max_pwm[i]));
   }
 }
 
@@ -350,52 +462,44 @@ static void MDD_SendStatus(void) {
   tx_data[3] = g_limit_sw_state[3];
   tx_data[4] = g_error_code;
   tx_data[5] = (uint8_t)g_mode;
+  tx_data[6] = (uint8_t)(((uint8_t)g_ctrl_mode[0] & 0x03U) |
+                         (((uint8_t)g_ctrl_mode[1] & 0x03U) << 2) |
+                         (((uint8_t)g_ctrl_mode[2] & 0x03U) << 4) |
+                         (((uint8_t)g_ctrl_mode[3] & 0x03U) << 6));
+  tx_data[7] = 0U;
 
-  if (Can_Transmit(&hcan1, CAN_ID_STATUS, tx_data, 8U) != HAL_OK) {
+  uint32_t id = MDD_MakeCanId(MDD_NODE_ID, MDD_MSG_STATUS, 0U);
+  if (Can_TransmitExt(&hcan1, id, tx_data, 8U) != HAL_OK) {
     g_error_code |= ERR_CAN_TX_FAIL;
   } else {
     g_error_code &= (uint8_t)~ERR_CAN_TX_FAIL;
   }
 }
 
-static void MDD_SendEncoderDeg(void) {
+static void MDD_SendEncoderDegPair(uint8_t sub_id) {
   uint8_t deg_data[8] = {0};
+  int base_ch = (int)sub_id * 2;
 
-  for (int i = 0; i < MOTOR_COUNT; i++) {
-    /* 角度を0.1度単位に変換してint16_tにクランプする */
-    int32_t deg_raw = (int32_t)(g_encoder_data[i].deg * 10.0);
-    if (deg_raw > 32767)
-      deg_raw = 32767;
-    if (deg_raw < -32768)
-      deg_raw = -32768;
-    int16_t deg_val = (int16_t)deg_raw;
-    deg_data[i * 2] = (uint8_t)((uint16_t)deg_val & 0xFFU);
-    deg_data[i * 2 + 1] = (uint8_t)(((uint16_t)deg_val >> 8U) & 0xFFU);
-  }
+  MDD_WriteF32Le(&deg_data[0], (float)g_encoder_data[base_ch].deg);
+  MDD_WriteF32Le(&deg_data[4], (float)g_encoder_data[base_ch + 1].deg);
 
-  if (Can_Transmit(&hcan1, CAN_ID_DEG, deg_data, 8U) != HAL_OK) {
+  uint32_t id = MDD_MakeCanId(MDD_NODE_ID, MDD_MSG_DEG, sub_id);
+  if (Can_TransmitExt(&hcan1, id, deg_data, 8U) != HAL_OK) {
     g_error_code |= ERR_CAN_TX_FAIL;
   } else {
     g_error_code &= (uint8_t)~ERR_CAN_TX_FAIL;
   }
 }
 
-static void MDD_SendEncoderRps(void) {
+static void MDD_SendEncoderRpsPair(uint8_t sub_id) {
   uint8_t rps_data[8] = {0};
+  int base_ch = (int)sub_id * 2;
 
-  for (int i = 0; i < MOTOR_COUNT; i++) {
-    /* 回転速度を0.01rps単位に変換してint16_tにクランプする */
-    int32_t rps_raw = (int32_t)(g_encoder_data[i].rps * 100.0);
-    if (rps_raw > 32767)
-      rps_raw = 32767;
-    if (rps_raw < -32768)
-      rps_raw = -32768;
-    int16_t rps_val = (int16_t)rps_raw;
-    rps_data[i * 2] = (uint8_t)((uint16_t)rps_val & 0xFFU);
-    rps_data[i * 2 + 1] = (uint8_t)(((uint16_t)rps_val >> 8U) & 0xFFU);
-  }
+  MDD_WriteF32Le(&rps_data[0], (float)g_encoder_data[base_ch].rps);
+  MDD_WriteF32Le(&rps_data[4], (float)g_encoder_data[base_ch + 1].rps);
 
-  if (Can_Transmit(&hcan1, CAN_ID_RPS, rps_data, 8U) != HAL_OK) {
+  uint32_t id = MDD_MakeCanId(MDD_NODE_ID, MDD_MSG_RPS, sub_id);
+  if (Can_TransmitExt(&hcan1, id, rps_data, 8U) != HAL_OK) {
     g_error_code |= ERR_CAN_TX_FAIL;
   } else {
     g_error_code &= (uint8_t)~ERR_CAN_TX_FAIL;
@@ -403,30 +507,33 @@ static void MDD_SendEncoderRps(void) {
 }
 
 static void MDD_SendPeriodicCan(uint32_t now) {
-  uint32_t wait_ms = ENCODER_TX_PERIOD_MS;
-  if (g_tx_step == MDD_TX_STEP_DEG) {
-    wait_ms = STATUS_PERIOD_MS;
-  }
-
-  if ((now - last_tx_tick) < wait_ms) {
+  if ((now - last_tx_tick) < TX_STEP_PERIOD_MS) {
     return;
   }
 
   last_tx_tick = now;
 
   switch (g_tx_step) {
-  case MDD_TX_STEP_DEG:
-    MDD_SendEncoderDeg();
-    g_tx_step = MDD_TX_STEP_RPS;
+  case MDD_TX_STEP_DEG_01:
+    MDD_SendEncoderDegPair(0U);
+    g_tx_step = MDD_TX_STEP_DEG_23;
     break;
-  case MDD_TX_STEP_RPS:
-    MDD_SendEncoderRps();
+  case MDD_TX_STEP_DEG_23:
+    MDD_SendEncoderDegPair(1U);
+    g_tx_step = MDD_TX_STEP_RPS_01;
+    break;
+  case MDD_TX_STEP_RPS_01:
+    MDD_SendEncoderRpsPair(0U);
+    g_tx_step = MDD_TX_STEP_RPS_23;
+    break;
+  case MDD_TX_STEP_RPS_23:
+    MDD_SendEncoderRpsPair(1U);
     g_tx_step = MDD_TX_STEP_STATUS;
     break;
   case MDD_TX_STEP_STATUS:
   default:
     MDD_SendStatus();
-    g_tx_step = MDD_TX_STEP_DEG;
+    g_tx_step = MDD_TX_STEP_DEG_01;
     break;
   }
 }
@@ -440,16 +547,24 @@ void MDD_Init(void) {
 #endif
 
   for (int i = 0; i < MOTOR_COUNT; i++) {
-    g_ctrl_mode[i] = MDD_CTRL_SPEED;
+    g_ctrl_mode[i] = MDD_CTRL_PWM;
     g_target_val[i] = 0.0;
     g_output_dir[i] = 1;
-    g_param_received[i] = 0U;
+    g_max_pwm[i] = 99U;
+    g_param_pi_received[i] = 0U;
+    g_param_d_received[i] = 0U;
     g_limit_sw_state[i] = 0U;
     g_limit_sw_diff_count[i] = 0U;
 
     Pid_Init(&g_pid[i]);
     Pid_setGainWithLimit(&g_pid[i], 0.0, 0.0, 0.0, 0.01, 100.0);
   }
+
+  /* 自局宛てとブロードキャスト(0xFF)の拡張IDのみを受信するようフィルタ設定 */
+  Can_ConfigExtFilter(&hcan1, 0U, MDD_MakeCanId(MDD_NODE_ID, 0U, 0U),
+                      0x1FFF0000U, CAN_FILTER_FIFO0);
+  Can_ConfigExtFilter(&hcan1, 1U, MDD_MakeCanId(MDD_NODE_ID_BROADCAST, 0U, 0U),
+                      0x1FFF0000U, CAN_FILTER_FIFO0);
 
   MotorDriver_Init(&g_motor[0], &htim12, TIM_CHANNEL_1, &htim12, TIM_CHANNEL_2);
   MotorDriver_Init(&g_motor[1], &htim1, TIM_CHANNEL_1, &htim1, TIM_CHANNEL_2);
@@ -466,7 +581,7 @@ void MDD_Init(void) {
   last_can_rx_tick = now;
   last_control_tick = now;
   last_tx_tick = now;
-  g_tx_step = MDD_TX_STEP_DEG;
+  g_tx_step = MDD_TX_STEP_DEG_01;
 }
 
 void MDD_Update(void) {
@@ -483,6 +598,6 @@ void MDD_Update(void) {
     MDD_RunControlStep();
   }
 
-  /* エンコーダ角度と回転速度およびステータスを1フレームずつ順番に送信する */
+  /* 角度2フレーム、速度2フレーム、ステータス1フレームを順番に送信する */
   MDD_SendPeriodicCan(now);
 }

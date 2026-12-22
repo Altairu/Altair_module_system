@@ -21,16 +21,31 @@ try:
 except ImportError:
     CAN_AVAILABLE = False
 
+import struct
+
 # ───────────────────────────────────────────────
-# 定数
+# 定数 (MDD CAN プロトコル v2: 29bit 拡張ID + float)
 # ───────────────────────────────────────────────
-CAN_ID_PARAM_BASE = 0x200  # Motor1-4: 0x200-0x203
-CAN_ID_MODE       = 0x210  # 4B モード設定
-CAN_ID_TARGET     = 0x220  # 8B 目標値設定
-CAN_ID_STATUS     = 0x230  # 6B ステータス返信
-# エンコーダー送信 ID (スロット規則: DEG = baseId + 0x40, RPS = baseId + 0x50)
-CAN_ID_DEG        = 0x240  # 8B エンコーダ角度 (int16_t×4, 0.1度単位)
-CAN_ID_RPS        = 0x250  # 8B エンコーダ回転速度 (int16_t×4, 0.01rps単位)
+MDD_NODE_ID       = 1
+MDD_CAN_PREFIX    = 0x1E
+MDD_MSG_PARAM_PI  = 0x01
+MDD_MSG_PARAM_D   = 0x02
+MDD_MSG_MODE      = 0x03
+MDD_MSG_COMMAND   = 0x04
+MDD_MSG_TARGET    = 0x10
+MDD_MSG_STATUS    = 0x20
+MDD_MSG_DEG       = 0x21
+MDD_MSG_RPS       = 0x22
+
+def mdd_can_id(node_id: int, msg_type: int, sub_id: int = 0) -> int:
+    return (MDD_CAN_PREFIX << 24) | ((node_id & 0xFF) << 16) | ((msg_type & 0xFF) << 8) | (sub_id & 0xFF)
+
+CAN_ID_PARAM_BASE = mdd_can_id(MDD_NODE_ID, MDD_MSG_PARAM_PI, 0)
+CAN_ID_MODE       = mdd_can_id(MDD_NODE_ID, MDD_MSG_MODE, 0)
+CAN_ID_TARGET     = mdd_can_id(MDD_NODE_ID, MDD_MSG_TARGET, 0)
+CAN_ID_STATUS     = mdd_can_id(MDD_NODE_ID, MDD_MSG_STATUS, 0)
+CAN_ID_DEG        = mdd_can_id(MDD_NODE_ID, MDD_MSG_DEG, 0)
+CAN_ID_RPS        = mdd_can_id(MDD_NODE_ID, MDD_MSG_RPS, 0)
 
 TX_INTERVAL_10MS = 0.010
 RX_TIMEOUT_FAST = 0.005
@@ -40,11 +55,11 @@ TARGET_LOG_MIN_INTERVAL = 0.2
 APP_MODE_PARAMETER = 0
 APP_MODE_CONTROL = 1
 
-# コントロールモード
-CONTROL_SPEED = 0
-CONTROL_ANGLE = 1
-CONTROL_POSITION = 2
-MODE_NAMES = {CONTROL_SPEED: "速度", CONTROL_ANGLE: "角度", CONTROL_POSITION: "位置"}
+# コントロールモード (v2: 0=PWM, 1=速度, 2=角度)
+CONTROL_PWM = 0
+CONTROL_SPEED = 1
+CONTROL_ANGLE = 2
+MODE_NAMES = {CONTROL_PWM: "PWM", CONTROL_SPEED: "速度", CONTROL_ANGLE: "角度"}
 
 ERR_INIT_TIMEOUT = 0x01
 ERR_CAN_RX_TIMEOUT = 0x02
@@ -189,37 +204,30 @@ class CANBackend:
         return value & 0xFF, (value >> 8) & 0xFF
 
     def _send_mode_frame(self):
-        payload = bytearray(4)
-
+        payload = bytearray(8)
         with self.lock:
             for i in range(4):
                 payload[i] = self._motors[i]["mode"] & 0xFF
+        payload[4] = 1  # enable=1
 
-        msg = can.Message(is_extended_id=False, arbitration_id=CAN_ID_MODE, data=payload)
+        msg = can.Message(is_extended_id=True, arbitration_id=mdd_can_id(MDD_NODE_ID, MDD_MSG_MODE, 0), data=payload)
         self.bus.send(msg)
-        self._log(f"📤 0x210(mode) 送信: mode={[MODE_NAMES[self._motors[i]['mode']] for i in range(4)]}")
+        self._log(f"📤 MODE(v2) 送信: mode={[MODE_NAMES.get(self._motors[i]['mode'], '?') for i in range(4)]}")
 
     def _send_target_frame(self):
-        """0x220: 制御実行モード中の目標値 x10"""
-        payload = bytearray(8)
-
+        """MSG=0x10 SUB=0,1: 目標値 float LE x 2"""
         with self.lock:
-            for i in range(4):
-                scaled_target = int(round(float(self._motors[i]["target"]) * 10.0))
-                scaled_target = max(-32768, min(32767, scaled_target))
-                low, high = self._encode_i16_le(scaled_target)
-                payload[i * 2] = low
-                payload[i * 2 + 1] = high
+            t = [float(self._motors[i]["target"]) for i in range(4)]
+        for sub_id, (a, b) in enumerate([(t[0], t[1]), (t[2], t[3])]):
+            payload = struct.pack("<ff", a, b)
+            msg = can.Message(is_extended_id=True, arbitration_id=mdd_can_id(MDD_NODE_ID, MDD_MSG_TARGET, sub_id), data=payload)
+            self.bus.send(msg)
 
-        msg = can.Message(is_extended_id=False, arbitration_id=CAN_ID_TARGET, data=payload[:8])
-        self.bus.send(msg)
-
-        with self.lock:
-            target_signature = tuple(int(self._motors[i]["target"]) for i in range(4))
+        target_signature = tuple(t)
         now = time.perf_counter()
         should_log = (target_signature != self._last_target_signature) or ((now - self._last_target_log_time) >= TARGET_LOG_MIN_INTERVAL)
         if should_log:
-            self._log(f"📤 0x220(target) 送信: target={list(target_signature)}")
+            self._log(f"📤 TARGET(v2) 送信: target={list(target_signature)}")
             self._last_target_signature = target_signature
             self._last_target_log_time = now
 

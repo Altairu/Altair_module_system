@@ -23,6 +23,7 @@ typedef struct
     double diameter;         // エンコーダ接続ホイールの直径
     int period;
     int limit;
+    long int offset_count;   // 任意角度プリセット用のオフセットカウント
     double before_rot;
     double before_deg;
     uint32_t last_time;      // 速度計算用タイムスタンプ（複数インスタンス対応）
@@ -32,5 +33,6 @@ void Encoder_Init(Encoder *encoder, TIM_HandleTypeDef *htim, double diameter, in
 int Encoder_Read(Encoder *encoder);
 void Encoder_Interrupt(Encoder *encoder, EncoderData *encoder_data);
 void Encoder_Reset(Encoder *encoder);
+void Encoder_SetAngleDeg(Encoder *encoder, EncoderData *encoder_data, double deg);
 
 #endif /* ENCODER_H_ */

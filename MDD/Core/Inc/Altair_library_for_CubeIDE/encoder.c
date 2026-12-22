@@ -8,6 +8,7 @@ void Encoder_Init(Encoder *encoder, TIM_HandleTypeDef *htim, double diameter, in
     encoder->diameter = diameter;
     encoder->period = period;
     encoder->limit = 0;
+    encoder->offset_count = 0;
     encoder->before_rot = 0.0;
     encoder->before_deg = 0.0;
     encoder->last_time = 0;
@@ -55,7 +56,7 @@ void Encoder_Interrupt(Encoder *encoder, EncoderData *encoder_data)
         Encoder_Reset(encoder);
     }
 
-    encoder_data->count = Encoder_Read(encoder) + encoder->limit * 20000;
+    encoder_data->count = Encoder_Read(encoder) + encoder->limit * 20000 + encoder->offset_count;
     encoder_data->rot = encoder_data->count / (double)encoder->ppr;
     encoder_data->deg = encoder_data->rot * 360.0;
     encoder_data->distance = encoder_data->rot * (PI * encoder->diameter);
@@ -74,4 +75,28 @@ void Encoder_Interrupt(Encoder *encoder, EncoderData *encoder_data)
 void Encoder_Reset(Encoder *encoder)
 {
     __HAL_TIM_SET_COUNTER(encoder->htim, TIMER_MAX_COUNT / 2); // カウンタを中央にリセット
+}
+
+void Encoder_SetAngleDeg(Encoder *encoder, EncoderData *encoder_data, double deg)
+{
+    double rot = deg / 360.0;
+    long int target_count = (long int)llround(rot * (double)encoder->ppr);
+
+    // ハードウェアカウンタを中央に戻し、指定角度のカウントをオフセットとして保持する
+    Encoder_Reset(encoder);
+    encoder->limit = 0;
+    encoder->offset_count = target_count;
+    encoder->before_rot = rot;
+    encoder->before_deg = deg;
+    encoder->last_time = HAL_GetTick();
+
+    if (encoder_data != NULL)
+    {
+        encoder_data->count = target_count;
+        encoder_data->rot = rot;
+        encoder_data->deg = deg;
+        encoder_data->distance = rot * (PI * encoder->diameter);
+        encoder_data->rps = 0.0;
+        encoder_data->velocity = 0.0;
+    }
 }

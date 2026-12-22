@@ -63,7 +63,28 @@ HAL_StatusTypeDef Can_Init(CAN_HandleTypeDef *hcan, const CanInitConfig *config)
     return HAL_OK;
 }
 
-// 送信関数（空きメールボックス待機・タイムアウト付き）
+// 拡張ID用の32bitマスクフィルタ設定
+HAL_StatusTypeDef Can_ConfigExtFilter(CAN_HandleTypeDef *hcan, uint32_t filter_bank, uint32_t ext_id, uint32_t ext_mask, uint32_t fifo) {
+    CAN_FilterTypeDef filter;
+    // STM32F4 32bitマスクモード: bit31..3=EXTID[28:0], bit2=IDE, bit1=RTR, bit0=0
+    uint32_t id_reg   = ((ext_id & 0x1FFFFFFFU) << 3) | 0x04U;
+    uint32_t mask_reg = ((ext_mask & 0x1FFFFFFFU) << 3) | 0x06U;
+
+    filter.FilterIdHigh         = (uint16_t)((id_reg >> 16) & 0xFFFFU);
+    filter.FilterIdLow          = (uint16_t)(id_reg & 0xFFFFU);
+    filter.FilterMaskIdHigh     = (uint16_t)((mask_reg >> 16) & 0xFFFFU);
+    filter.FilterMaskIdLow      = (uint16_t)(mask_reg & 0xFFFFU);
+    filter.FilterFIFOAssignment = fifo;
+    filter.FilterBank           = filter_bank;
+    filter.SlaveStartFilterBank = 14U;
+    filter.FilterMode           = CAN_FILTERMODE_IDMASK;
+    filter.FilterScale          = CAN_FILTERSCALE_32BIT;
+    filter.FilterActivation     = CAN_FILTER_ENABLE;
+
+    return HAL_CAN_ConfigFilter(hcan, &filter);
+}
+
+// 送信関数（標準ID / 空きメールボックス待機・タイムアウト付き）
 HAL_StatusTypeDef Can_Transmit(CAN_HandleTypeDef *hcan, uint32_t std_id, uint8_t *pData, uint8_t size) {
     CAN_TxHeaderTypeDef tx_header;
     uint32_t tx_mailbox;
@@ -81,6 +102,31 @@ HAL_StatusTypeDef Can_Transmit(CAN_HandleTypeDef *hcan, uint32_t std_id, uint8_t
     tx_header.StdId              = std_id;
     tx_header.RTR                = CAN_RTR_DATA;
     tx_header.IDE                = CAN_ID_STD;
+    tx_header.DLC                = size;
+    tx_header.TransmitGlobalTime = DISABLE;
+
+    return HAL_CAN_AddTxMessage(hcan, &tx_header, pData, &tx_mailbox);
+}
+
+// 送信関数（29bit拡張ID / 空きメールボックス待機・タイムアウト付き）
+HAL_StatusTypeDef Can_TransmitExt(CAN_HandleTypeDef *hcan, uint32_t ext_id, uint8_t *pData, uint8_t size) {
+    CAN_TxHeaderTypeDef tx_header;
+    uint32_t tx_mailbox;
+    uint32_t deadline = HAL_GetTick() + CAN_TX_TIMEOUT_MS;
+
+    // 空きメールボックスができるまで待つ
+    while (HAL_CAN_GetTxMailboxesFreeLevel(hcan) == 0) {
+        if (HAL_GetTick() >= deadline) {
+            // タイムアウト：詰まった古い送信要求を全キャンセルして新しいデータを送る
+            HAL_CAN_AbortTxRequest(hcan, CAN_TX_MAILBOX0 | CAN_TX_MAILBOX1 | CAN_TX_MAILBOX2);
+            break;
+        }
+    }
+
+    tx_header.StdId              = 0U;
+    tx_header.ExtId              = ext_id & 0x1FFFFFFFU;
+    tx_header.RTR                = CAN_RTR_DATA;
+    tx_header.IDE                = CAN_ID_EXT;
     tx_header.DLC                = size;
     tx_header.TransmitGlobalTime = DISABLE;
 
@@ -118,7 +164,15 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan) {
         }
 
         CanRxData *slot = &queue->buf[head];
-        slot->std_id = rx_header.StdId;
+        if (rx_header.IDE == CAN_ID_EXT) {
+            slot->is_extended = 1U;
+            slot->ext_id      = rx_header.ExtId;
+            slot->std_id      = 0U;
+        } else {
+            slot->is_extended = 0U;
+            slot->std_id      = rx_header.StdId;
+            slot->ext_id      = 0U;
+        }
         slot->dlc    = rx_header.DLC;
         for (uint8_t i = 0; i < 8; i++) {
             slot->data[i] = rx_buf[i];
