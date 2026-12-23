@@ -38,7 +38,8 @@ extern TIM_HandleTypeDef htim14;
 
 #define ENCODER_PPR 8192
 #define ENCODER_PERIOD_MS 1
-#define CONTROL_PERIOD_MS 10
+/* 制御周期 [ms] (1ms = 1000Hz) */
+#define CONTROL_PERIOD_MS 1
 
 /* 定期送信の1フレーム間隔 [ms] (LANtoCANの5ms受信仕様に合わせ5ms間隔 / 5フレームで25ms周期) */
 #define TX_STEP_PERIOD_MS 5
