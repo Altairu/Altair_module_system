@@ -40,10 +40,11 @@ extern TIM_HandleTypeDef htim14;
 #define ENCODER_PERIOD_MS 1
 #define CONTROL_PERIOD_MS 10
 
-/* 定期送信の1フレーム間隔 [ms] (5フレームで10ms〜15ms周期) */
-#define TX_STEP_PERIOD_MS 2
+/* 定期送信の1フレーム間隔 [ms] (LANtoCANの5ms受信仕様に合わせ5ms間隔 / 5フレームで25ms周期) */
+#define TX_STEP_PERIOD_MS 5
 #define INIT_WAIT_TIMEOUT_MS 2000
 #define CAN_RX_TIMEOUT_MS 1000
+#define LED_BLINK_HALF_PERIOD_MS 250U /* 0.5秒周期点滅 (250ms ON / 250ms OFF) */
 
 /* 29bit 拡張ID 構造:
  * bit 28..24: プロトコル識別子 (0x1E = Altair MDD 固定)
@@ -97,7 +98,9 @@ static uint8_t g_error_code = ERR_NORMAL;
 
 static uint32_t boot_tick = 0U;
 static uint32_t last_can_rx_tick = 0U;
+static uint32_t last_can_link_tick = 0U;
 static uint32_t last_control_tick = 0U;
+static uint8_t g_can_linked = 0U;
 static uint32_t last_tx_tick = 0U;
 static MDD_TxStep_t g_tx_step = MDD_TX_STEP_DEG_01;
 
@@ -377,6 +380,8 @@ static void MDD_ProcessCan(void) {
     }
 
     last_can_rx_tick = HAL_GetTick();
+    last_can_link_tick = last_can_rx_tick;
+    g_can_linked = 1U;
 
     switch (msg_type) {
     case MDD_MSG_PARAM_PI:
@@ -400,6 +405,44 @@ static void MDD_ProcessCan(void) {
       break;
     }
   }
+}
+
+static void MDD_UpdateCanLink(uint32_t now) {
+  uint32_t tsr = hcan1.Instance->TSR;
+  uint32_t esr = hcan1.Instance->ESR;
+
+  /* バスオフ/エラーパッシブでなく、直近の送信で相手ノードのACKが返っていればリンク確立とみなす */
+  if (((esr & (CAN_ESR_BOFF | CAN_ESR_EPVF)) == 0U) &&
+      ((tsr & (CAN_TSR_TXOK0 | CAN_TSR_TXOK1 | CAN_TSR_TXOK2)) != 0U)) {
+    g_can_linked = 1U;
+    last_can_link_tick = now;
+  }
+
+  if (((esr & (CAN_ESR_BOFF | CAN_ESR_EPVF)) != 0U) ||
+      ((now - last_can_link_tick) >= CAN_RX_TIMEOUT_MS)) {
+    g_can_linked = 0U;
+  }
+}
+
+static void MDD_UpdateLed(uint32_t now) {
+#ifdef LED_Pin
+  if ((g_mode == MDD_MODE_CONTROL) &&
+      ((g_error_code & ERR_CAN_RX_TIMEOUT) == 0U)) {
+    /* 制御実行中は常時点灯 */
+    HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET);
+  } else if (g_can_linked != 0U) {
+    /* CAN接続中は0.5s周期で点滅 */
+    GPIO_PinState state =
+        (((now / LED_BLINK_HALF_PERIOD_MS) & 1U) == 0U) ? GPIO_PIN_SET
+                                                        : GPIO_PIN_RESET;
+    HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, state);
+  } else {
+    /* CAN未接続時は消灯 */
+    HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);
+  }
+#else
+  (void)now;
+#endif
 }
 
 static void MDD_UpdateErrorFlags(uint32_t now) {
@@ -580,8 +623,10 @@ void MDD_Init(void) {
   uint32_t now = HAL_GetTick();
   boot_tick = now;
   last_can_rx_tick = now;
+  last_can_link_tick = 0U;
   last_control_tick = now;
   last_tx_tick = now;
+  g_can_linked = 0U;
   g_tx_step = MDD_TX_STEP_DEG_01;
 }
 
@@ -589,6 +634,8 @@ void MDD_Update(void) {
   uint32_t now = HAL_GetTick();
   MDD_ProcessCan();
   MDD_UpdateErrorFlags(now);
+  MDD_UpdateCanLink(now);
+  MDD_UpdateLed(now);
 
   for (int i = 0; i < MOTOR_COUNT; i++) {
     Encoder_Interrupt(&g_encoder[i], &g_encoder_data[i]);
